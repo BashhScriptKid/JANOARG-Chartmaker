@@ -28,6 +28,17 @@ namespace JANOARG.Chartmaker.Behaviors.Chartmaker
         public Camera MainCamera;
         public PlayerViewCamera CameraProps;
         public Image  BoundingBox;
+
+        /// <summary>
+        /// The main camera's Euler angles, cached for the frame.
+        /// </summary>
+        /// <remarks>
+        /// Reading Transform.eulerAngles decomposes a quaternion every time it is asked,
+        /// and the flick emblem asks once per flickable note. On a chart dense enough
+        /// that is thousands of decompositions per frame for a value that cannot change
+        /// within the frame.
+        /// </remarks>
+        public Vector3 MainCameraEulerAngles { get; private set; }
         [Space]
         public ChartManager Manager;
 
@@ -412,6 +423,10 @@ namespace JANOARG.Chartmaker.Behaviors.Chartmaker
 
                 RenderSettings.fogColor = MainCamera.backgroundColor = Manager.PalleteManager.CurrentPallete.BackgroundColor;
                 BoundingBox.color = Manager.PalleteManager.CurrentPallete.InterfaceColor;
+
+                // Cached before the players below read it: the camera's pose is settled
+                // for the frame by this point.
+                MainCameraEulerAngles = MainCamera.transform.eulerAngles;
 
                 sr_GroupPlayers.Begin();
 
@@ -1594,6 +1609,7 @@ namespace JANOARG.Chartmaker.Behaviors.Chartmaker
                 CurrentWorldViewMode = WorldViewMode.Freecam;
             }
             MainCamera.transform.Translate(delta);
+            MainCameraEulerAngles = MainCamera.transform.eulerAngles;
             UpdateHandles();
         }
 
@@ -1610,6 +1626,7 @@ namespace JANOARG.Chartmaker.Behaviors.Chartmaker
                 rotation.y + delta.y,
                 0
             );
+            MainCameraEulerAngles = MainCamera.transform.eulerAngles;
             UpdateHandles();
         }
 

@@ -1311,16 +1311,30 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
 
             Texture2D tex = null;
             RenderTexture rtex = null;
-            
+            RenderTexture rtexAlt = null;
+
             var chartmaker = Behaviors.Chartmaker.Chartmaker.main;
             var loaderPanel = chartmaker.LoaderPanel;
 
             chartmaker.RenderInProgress = true;
 
-            // The render drives songSource.time each frame; put the playhead back where it was
-            // when the render ends (completed or cancelled), so the editor isn't left at the
+            // The render drives the scene from its own clock and takes its audio from
+            // ffmpeg reading the song file directly, so the editor's audio source has
+            // nothing to do while it runs. Put the playhead back where it was when the
+            // render ends (completed or cancelled), so the editor isn't left at the
             // render's last frame.
             float restorePlayhead = chartmaker.SongTime;
+
+            // A playing source would sound the song over the render, and it would also
+            // set the editor's per-frame hit sounds off. Parking the playhead also
+            // stops the pre-song lead-in, which would otherwise start the source
+            // part-way through the render. It is restored at the end of the render.
+            bool songWasPlaying = chartmaker.IsPlaying;
+            if (songWasPlaying)
+            {
+                chartmaker.SeekTo(0);
+                if (chartmaker.SongSource) chartmaker.SongSource.Pause();
+            }
 
             bool chartmakerCanvasWasEnabled = chartmaker.ChartmakerCanvas.enabled;
 
@@ -1396,16 +1410,27 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                 string extensionArg = ((MediaFormat)Prefs.OutputType).ToString();
 
                 // Setup camera and render texture
+                //
+                // Two targets are used and alternated between frames. A readback of
+                // one of them stays in flight while the next frame is rendered into
+                // the other, so the GPU is never left idle waiting for the CPU to
+                // copy the previous frame out. Reading a target and rendering into
+                // it at the same time is what the alternation avoids.
                 int originalAntiAliasing;
                 try
                 {
-                    rtex = new RenderTexture(resolution.x, resolution.y, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB);
                     originalAntiAliasing = QualitySettings.antiAliasing;
                     QualitySettings.antiAliasing = Prefs.AntiAliasing;
+
+                    rtex    = new RenderTexture(resolution.x, resolution.y, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB);
+                    rtexAlt = new RenderTexture(resolution.x, resolution.y, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB);
+
                     _Camera.targetTexture = rtex;
                     _Camera.rect = new Rect(0, 0, resolution.x, resolution.y);
                     _Camera.fieldOfView = fov;
+
                     rtex.Create();
+                    rtexAlt.Create();
                 }
                 catch (Exception e)
                 {
@@ -1575,7 +1600,13 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                 string ffmpegArgs = $"-f rawvideo -pix_fmt rgb24 -s {resolution.x}x{resolution.y} -r {frameRateArg} -i pipe:0 " +
                                     audioInputArgs +
                                     $"-map 0:v -map 1:a " +
-                                    $"-vcodec {videoFormatArg} -vf format=rgb24 -pix_fmt yuv420p -acodec {audioFormatArg} " +
+                                    // vflip puts the raw bytes the right way up. Unity's readback
+                                    // is bottom-up (row 0 is the bottom of the image) and rawvideo
+                                    // expects the opposite, so the flip has to happen somewhere.
+                                    // Doing it here rather than in the capture loop keeps a
+                                    // full-frame copy per frame off the render thread, and it
+                                    // runs on ffmpeg's own threads instead.
+                                    $"-vcodec {videoFormatArg} -vf vflip,format=rgb24 -pix_fmt yuv420p -acodec {audioFormatArg} " +
                                     presetOption +
                                     $"{videoQualityOptions} {audioQualityOptions} " +
                                     $"-r {frameRateArg} -fps_mode cfr " +
@@ -1642,7 +1673,8 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                 var renderTimer = new System.Diagnostics.Stopwatch();
                 var requestTimer = new System.Diagnostics.Stopwatch();
                 var collectTimer = new System.Diagnostics.Stopwatch();
-                double updateSceneMs = 0, renderMs = 0, requestMs = 0, collectMs = 0;
+                var readbackWaitTimer = new System.Diagnostics.Stopwatch();
+                double updateSceneMs = 0, renderMs = 0, requestMs = 0, collectMs = 0, readbackWaitMs = 0;
                 int pacingFrameCount = 0;
 
                 loaderPanel.ProgressLabel.text = $"Streaming frames... (0/{totalFrames})";
@@ -1711,8 +1743,8 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                 pipingThread.Start();
 
 
-                // Async GPU readback hides PCI transfer latency by overlapping
-                // readback of frame N with scene update + render of frame N+1.
+                // Async GPU readback hides PCI transfer latency by overlapping the
+                // readback of frame N with the scene update and render of frame N+1.
                 // Falls back to synchronous ReadPixels on APIs that don't support it
                 // (OpenGL ES — Android builds).
                 bool useAsyncReadback = SystemInfo.supportsAsyncGPUReadback;
@@ -1749,8 +1781,18 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                 }
 
                 // Shared helpers used by both paths.
+                //
+                // Writing to a TMP label rebuilds its mesh, and the capture loop can
+                // reach this thousands of times over a render -- the encoder-wait loop
+                // alone calls it once per player loop pass. Ten times a second is
+                // enough for the bar to look alive and cheap enough to be free.
+                double lastProgressUpdate = -1;
                 void UpdateProgress()
                 {
+                    double now = renderStopwatch.Elapsed.TotalSeconds;
+                    if (lastProgressUpdate >= 0 && now - lastProgressUpdate < 0.1) return;
+                    lastProgressUpdate = now;
+
                     UpdateETAProgress(framePipedIndex, totalFrames);
                     loaderPanel.ActionLabel.text = $"Rendering... ({framePipedIndex} / {totalFrames})";
                     loaderPanel.ProgressLabel.text = _EtaString;
@@ -1783,7 +1825,8 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                 {
                     string stages = pacingFrameCount > 0
                         ? $", update {updateSceneMs / pacingFrameCount:F1}ms, render {renderMs / pacingFrameCount:F1}ms, " +
-                          $"request {requestMs / pacingFrameCount:F1}ms, collect {collectMs / pacingFrameCount:F1}ms"
+                          $"request {requestMs / pacingFrameCount:F1}ms, collect {collectMs / pacingFrameCount:F1}ms " +
+                          $"(gpu wait {readbackWaitMs / pacingFrameCount:F1}ms)"
                         : "";
 
                     UnityEngine.Debug.Log(
@@ -1791,7 +1834,7 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                         $"encoder wait {avgWaitMs:F1}ms, interval {YieldInterval()} frames, " +
                         $"progress every {(avgYieldMs / yieldOverheadBudget):F0}ms{stages}");
 
-                    updateSceneMs = renderMs = requestMs = collectMs = 0;
+                    updateSceneMs = renderMs = requestMs = collectMs = readbackWaitMs = 0;
                     pacingFrameCount = 0;
                 }
 
@@ -1826,7 +1869,13 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                 {
                     float time = (float)(frameOrigin + idx / (double)frameRate);
                     float audioTime = Mathf.Clamp(time, 0f, songSource.clip.length);
-                    songSource.time = audioTime;
+
+                    // The editor's audio source is deliberately not seeked here. The render
+                    // drives the scene from its own clock, and the audio for the output comes
+                    // from ffmpeg reading the file directly, so the source has nothing to do
+                    // during the render. Writing to it costs a decoder seek on every frame,
+                    // and a playing source would also sound the song over the render and set
+                    // the per-frame hit sounds off.
                     float sec  = time >= 0f ? audioTime : time;
                     float beat = chartmaker.CurrentSong.Timing.ToBeat(sec);
 
@@ -1894,35 +1943,50 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
 
                 int stride = resolution.x * 3;
 
-                // Staging buffer: NativeArray data is copied out here on the main thread
-                // (NativeArray becomes invalid after the next Request call), then the
-                // vertical flip runs on a worker via Task.Run.
-                byte[] staging = new byte[resolution.x * resolution.y * 3];
-                Task pendingFlipTask = null;
-
-                void ScheduleFlip(NativeArray<byte> data)
+                // Copies a readback payload into a pooled frame buffer and hands it to the
+                // piping thread.
+                //
+                // The bytes are bottom-up -- row 0 is the bottom of the image -- which is
+                // the opposite of what rawvideo wants, so ffmpeg's vflip filter puts them
+                // the right way up. Doing the flip there rather than here keeps a second
+                // full-frame pass off the render thread and off the critical path.
+                void CopyAndEnqueue(NativeArray<byte> data)
                 {
                     byte[] frameBuffer = RentBuffer();
-                    data.CopyTo(staging);
-                    pendingFlipTask = Task.Run(() =>
-                    {
-                        int h = resolution.y;
-                        for (int y = 0; y < h; y++)
-                            Buffer.BlockCopy(staging, (h - 1 - y) * stride,
-                                             frameBuffer, y * stride, stride);
-                        frameQueue.Enqueue(frameBuffer);
-                    });
-                }
-
-
-                void FlipAndEnqueueManaged(byte[] src)
-                {
-                    byte[] frameBuffer = RentBuffer();
-                    for (int y = 0; y < resolution.y; y++)
-                        Buffer.BlockCopy(src, (resolution.y - 1 - y) * stride,
-                                         frameBuffer, y * stride, stride);
+                    NativeArray<byte>.Copy(data, frameBuffer, data.Length);
                     frameQueue.Enqueue(frameBuffer);
                 }
+
+                // Same, for the synchronous fallback path, where the payload lives in a
+                // Texture2D rather than in a readback request.
+                void CopyAndEnqueueManaged(Texture2D texture)
+                {
+                    byte[] frameBuffer = RentBuffer();
+
+                    // The non-generic overload hands back a managed copy, so ask for
+                    // the byte view of the texture's own memory instead.
+                    NativeArray<byte> raw = texture.GetRawTextureData<byte>();
+
+                    if (raw.Length == frameBuffer.Length)
+                        NativeArray<byte>.Copy(raw, frameBuffer, raw.Length);
+                    else
+                    {
+                        // The texture's raw data and the frame buffer disagree on their
+                        // layout, so go through a managed copy and take the rows from
+                        // there. Only reached on the synchronous fallback path.
+                        byte[] src = raw.ToArray();
+
+                        for (int y = 0; y < resolution.y; y++)
+                            Buffer.BlockCopy(src, y * stride, frameBuffer, y * stride, stride);
+                    }
+
+                    frameQueue.Enqueue(frameBuffer);
+                }
+
+                // The target a frame is rendered into. Alternating between two of them
+                // keeps a readback of one in flight while the other is drawn into, which
+                // is what lets the copy below run while the GPU renders.
+                RenderTexture TargetFor(int idx) => (idx & 1) == 0 ? rtex : rtexAlt;
 
                 {
                     int warmupStep = Mathf.Max(1, totalFrames / 8);
@@ -1930,6 +1994,7 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                     {
                         UpdateScene(i);
                         RenderTexture.active = rtex;
+                        _Camera.targetTexture = rtex;
                         _Camera.Render();
                     }
 
@@ -1939,71 +2004,110 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
 
                 if (useAsyncReadback)
                 {
-                    // Pipelined async path:
-                    // Collect frame N's readback → render frame N+1 → issue readback → repeat.
-                    // Collect comes before render so the RT is not overwritten before
-                    // the previous readback is drained.
+                    // Pipelined async path.
+                    //
+                    // One frame is always in flight: the GPU is rendering frame N while
+                    // the CPU copies frame N-1's payload out. The previous implementation
+                    // drained the readback before rendering the next frame, which
+                    // serialised the whole chain -- render, stall, copy, render, stall --
+                    // and left the GPU idle for the whole of the copy.
+                    //
+                    // Two render targets are alternated so the target being read back is
+                    // never the one being drawn into: by the time frame N is rendered
+                    // into target N%2, the readback of that target (from frame N-2) has
+                    // already been drained.
                     AsyncGPUReadbackRequest pendingRequest = default;
                     bool hasPending = false;
+                    RenderTexture pendingTarget = null;
+
+                    // Waits for the previous frame's readback to land.
+                    //
+                    // This is also the point where the GPU is guaranteed to be done with
+                    // the previous frame, so the scene must not be changed for the next
+                    // one until after it. The wait is short because the GPU has had the
+                    // whole of the previous frame to get through the snapshot.
+                    void WaitForPending()
+                    {
+                        readbackWaitTimer.Restart();
+                        pendingRequest.WaitForCompletion();
+                        readbackWaitTimer.Stop();
+                        readbackWaitMs += readbackWaitTimer.Elapsed.TotalMilliseconds;
+                    }
+
+                    // Copies the previous frame's payload into the pool and hands it to
+                    // the piping thread. The payload is only valid until the next
+                    // request is issued, so this has to happen before the one that
+                    // follows it.
+                    void CollectPending()
+                    {
+                        collectTimer.Restart();
+
+                        if (pendingRequest.hasError)
+                        {
+                            // Fall back to sync for this frame.
+                            // ReadPixels reads the active target; without this it hits the
+                            // backbuffer, which is only legal inside the drawing phase.
+                            RenderTexture.active = pendingTarget;
+                            tex.ReadPixels(rectConfig, 0, 0);
+                            CopyAndEnqueueManaged(tex);
+                        }
+                        else
+                        {
+                            CopyAndEnqueue(pendingRequest.GetData<byte>());
+                        }
+
+                        collectTimer.Stop();
+                        collectMs += collectTimer.Elapsed.TotalMilliseconds;
+                    }
 
                     while (frameIndex < totalFrames || hasPending)
                     {
                         await WaitForQueueAsync();
 
-                        // Collect previous frame's readback BEFORE rendering the next
-                        // frame — rendering overwrites the RT, so we must drain the
-                        // pending readback first to avoid capturing the wrong content.
-                        if (hasPending)
-                        {
-                            collectTimer.Restart();
-
-                            AsyncGPUReadback.WaitAllRequests();
-                            // Wait for previous flip task before reusing staging buffer.
-                            pendingFlipTask?.Wait();
-
-                            if (pendingRequest.hasError)
-                            {
-                                // Fall back to sync for this frame.
-                                // ReadPixels reads the active target; without this it hits the
-                                // backbuffer, which is only legal inside the drawing phase.
-                                RenderTexture.active = rtex;
-                                tex.ReadPixels(rectConfig, 0, 0);
-                                FlipAndEnqueueManaged(tex.GetRawTextureData());
-                            }
-                            else
-                            {
-                                // Copy NativeArray → staging on main thread, schedule flip on worker.
-                                ScheduleFlip(pendingRequest.GetData<byte>());
-                            }
-
-                            collectTimer.Stop();
-                            collectMs += collectTimer.Elapsed.TotalMilliseconds;
-
-                            hasPending = false;
-                        }
-
                         if (frameIndex < totalFrames)
                         {
-                            // Render next frame into the RT now that the previous
-                            // readback has been collected.
+                            // Land the previous frame's readback before the scene is
+                            // touched: the wait is what guarantees the GPU is done with
+                            // the frame it is rendering.
+                            if (hasPending) WaitForPending();
+
                             UpdateScene(frameIndex);
 
+                            RenderTexture target = TargetFor(frameIndex);
+
                             renderTimer.Restart();
-                            RenderTexture.active = rtex;
+                            RenderTexture.active = target;
+                            _Camera.targetTexture = target;
                             _Camera.Render();
                             renderTimer.Stop();
                             renderMs += renderTimer.Elapsed.TotalMilliseconds;
 
+                            // Copy the previous frame out now, while the GPU is busy
+                            // with the frame that was just rendered.
+                            if (hasPending)
+                            {
+                                CollectPending();
+                                hasPending = false;
+                            }
+
                             // Issue readback for the frame we just rendered.
                             requestTimer.Restart();
-                            pendingRequest = AsyncGPUReadback.Request(rtex, 0, GraphicsFormat.R8G8B8_UNorm);
+                            pendingRequest = AsyncGPUReadback.Request(target, 0, GraphicsFormat.R8G8B8_UNorm);
                             requestTimer.Stop();
                             requestMs += requestTimer.Elapsed.TotalMilliseconds;
 
                             hasPending = true;
+                            pendingTarget = target;
                             frameIndex++;
                             frameYieldIndex++;
                             pacingFrameCount++;
+                        }
+                        else if (hasPending)
+                        {
+                            // No more frames to render: collect the last one.
+                            WaitForPending();
+                            CollectPending();
+                            hasPending = false;
                         }
 
                         CheckErrors();
@@ -2023,15 +2127,18 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
 
                         UpdateScene(frameIndex);
 
+                        RenderTexture target = TargetFor(frameIndex);
+
                         renderTimer.Restart();
-                        RenderTexture.active = rtex;
+                        RenderTexture.active = target;
+                        _Camera.targetTexture = target;
                         _Camera.Render();
                         renderTimer.Stop();
                         renderMs += renderTimer.Elapsed.TotalMilliseconds;
 
                         collectTimer.Restart();
                         tex.ReadPixels(rectConfig, 0, 0);
-                        FlipAndEnqueueManaged(tex.GetRawTextureData());
+                        CopyAndEnqueueManaged(tex);
                         collectTimer.Stop();
                         collectMs += collectTimer.Elapsed.TotalMilliseconds;
 
@@ -2047,9 +2154,6 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                         }
                     }
                 }
-
-                // Ensure the last flip task has enqueued its frame before signalling done.
-                pendingFlipTask?.Wait();
 
                 // Close the input stream to signal end of video data
                 rendering = false;
@@ -2122,6 +2226,12 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                 if (chartmaker.CurrentSong != null && chartmaker.SongSource != null && chartmaker.SongSource.clip != null)
                     chartmaker.SeekTo(restorePlayhead);
 
+                // The render paused the editor's audio source; hand it back the way it
+                // was. A negative playhead is handled by the pre-song clock instead,
+                // which starts the source on its own.
+                if (songWasPlaying && restorePlayhead >= 0 && chartmaker.SongSource != null)
+                    chartmaker.SongSource.Play();
+
                 QualitySettings.vSyncCount = previousVSyncCount;
 
                 KillFFmpegProcess();
@@ -2136,6 +2246,11 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                 {
                     rtex.Release();
                     Destroy(rtex);
+                }
+                if (rtexAlt != null)
+                {
+                    rtexAlt.Release();
+                    Destroy(rtexAlt);
                 }
                 if (tex != null)
                 {

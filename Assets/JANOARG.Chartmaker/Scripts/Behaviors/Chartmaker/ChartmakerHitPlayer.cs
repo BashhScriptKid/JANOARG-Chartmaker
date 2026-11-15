@@ -127,7 +127,7 @@ namespace JANOARG.Chartmaker.Behaviors.Chartmaker
                 
                 FlickEmblem.gameObject.SetActive(true);
                 FlickEmblem.sharedMaterial = mainMaterial;
-                FlickEmblem.transform.eulerAngles = PlayerView.main.MainCamera.transform.eulerAngles;
+                FlickEmblem.transform.eulerAngles = PlayerView.main.MainCameraEulerAngles;
             
                 bool directional = float.IsFinite(hit.Current.FlickDirection);
             
