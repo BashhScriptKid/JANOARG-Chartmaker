@@ -26,11 +26,7 @@ public class QuickBuild
         BuildWindows(path);
 
         // Build for Linux
-        DoBuildPlayer(new BuildPlayerOptions()
-        {
-            locationPathName = Path.Combine(path, "Chartmaker-linux-x86_64/Chartmaker.x86_64"),
-            target = BuildTarget.StandaloneLinux64
-        });
+        BuildLinux(path);
 
         string version = PlayerSettings.bundleVersion;
         if (string.IsNullOrEmpty(version)) version = "0.0.0";
@@ -122,12 +118,35 @@ public class QuickBuild
         BuildWindows(path);
     }
 
+    /// <summary>
+    /// Builds the Linux player on its own, without the Android and Windows builds and
+    /// without wiping the rest of the output folder.
+    /// </summary>
+    [MenuItem("JANOARG/Quick Build (Linux only)", priority = 1002)]
+    public static void BuildLinuxOnly()
+    {
+        string path = Path.Combine(Path.GetDirectoryName(Application.dataPath), "Builds");
+
+        Directory.CreateDirectory(path);
+
+        BuildLinux(path);
+    }
+
     static void BuildWindows(string path)
     {
         DoBuildPlayer(new BuildPlayerOptions()
         {
             locationPathName = Path.Combine(path, "Chartmaker-win-x86_64/Chartmaker.exe"),
             target = BuildTarget.StandaloneWindows64
+        });
+    }
+
+    static void BuildLinux(string path)
+    {
+        DoBuildPlayer(new BuildPlayerOptions()
+        {
+            locationPathName = Path.Combine(path, "Chartmaker-linux-x86_64/Chartmaker.x86_64"),
+            target = BuildTarget.StandaloneLinux64
         });
     }
 
