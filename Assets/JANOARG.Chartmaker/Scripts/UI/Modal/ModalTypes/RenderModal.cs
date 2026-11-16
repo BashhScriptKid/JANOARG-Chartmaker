@@ -1667,10 +1667,10 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                 const double yieldOverheadBudget = 0.05;
                 var captureTimer = System.Diagnostics.Stopwatch.StartNew();
                 var yieldTimer = new System.Diagnostics.Stopwatch();
-                var encoderWaitTimer = new System.Diagnostics.Stopwatch();
+                var poolWaitTimer = new System.Diagnostics.Stopwatch();
                 double avgCaptureMs = 0;
                 double avgYieldMs = 0;
-                double avgWaitMs = 0;
+                double avgPoolWaitMs = 0;
                 double lastPacingLogSec = 0;
 
                 var updateSceneTimer = new System.Diagnostics.Stopwatch();
@@ -1681,7 +1681,7 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
 
                 loaderPanel.ProgressLabel.text = $"Streaming frames... (0/{totalFrames})";
 
-                ConcurrentQueue<CaptureSlot> slotQueue = new();
+                ConcurrentQueue<CaptureSlot> readerQueue = new();
                 bool rendering = true;
                 bool brokenPipe = false;
                 Exception pipeError = null;
@@ -1689,11 +1689,12 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
 
                 // Frames are recycled through a fixed pool of slots rather than
                 // allocated per frame. A slot belongs to exactly one stage at a time:
-                // the free list, the render thread filling it, the queue, or the reader
-                // thread writing it out. The reader thread only hands a slot back
-                // once its bytes have reached the pipe, so the pool size doubles as
-                // the queue depth -- the producer stalls on an empty free list, and a
-                // slot can never be refilled while a queued frame still points at it.
+                // the free list, the render thread filling it, the in flight list, the
+                // reader queue, or the reader thread writing it out. The reader thread
+                // only hands a slot back once its bytes have reached the pipe, so the
+                // pool size doubles as the queue depth -- the producer stalls on an
+                // empty free list, and a slot can never be refilled while a queued
+                // frame still points at it.
                 int frameSize = resolution.x * resolution.y * 3; // RGB24 = 3 bytes per pixel
 
                 // Enough slack to ride out encoder hiccups without pinning gigabytes:
@@ -1717,24 +1718,31 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                     freeSlots.Enqueue(slot);
                 }
 
-                // The reader thread owns everything past the readback: it waits for the
-                // GPU, copies the frame out and writes it to the pipe. The render thread
-                // never waits for the GPU at all, so the two overlap -- the GPU is still
-                // working on an earlier frame while the next one is being defined.
+                // The reader thread owns everything past the readback: it copies the
+                // frame out and writes it to the pipe. The render thread never touches
+                // the frame's bytes.
+                //
+                // The GPU's completion flag can only be read from the render thread,
+                // so the render thread is the one that notices a frame has landed and
+                // hands it over. What it does not do is wait for the GPU: the frames
+                // are read back into slots that stay checked out until the reader
+                // thread is done with them, so the GPU can be many frames behind
+                // before anything here has to wait for it.
                 //
                 // The copy lands in a single scratch buffer that the reader thread
                 // reuses for every frame, so the frames are not buffered twice.
                 byte[] readerScratch = new byte[frameSize];
 
-                long readerWaitUs = 0;
                 long readerCopyUs = 0;
                 long readerWriteUs = 0;
+                long gpuLatencyUs = 0;
+                int gpuLatencyCount = 0;
 
                 var readerThread = new Thread(() =>
                 {
-                    while (rendering || !slotQueue.IsEmpty)
+                    while (rendering || !readerQueue.IsEmpty)
                     {
-                        if (!slotQueue.TryDequeue(out var slot))
+                        if (!readerQueue.TryDequeue(out var slot))
                         {
                             Thread.Sleep(1);
                             continue;
@@ -1742,24 +1750,6 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
 
                         try
                         {
-                            if (slot.HasRequest)
-                            {
-                                // The completion flag is written by the graphics thread, so
-                                // it can be polled from here without calling into the
-                                // graphics API off the render thread.
-                                var waitTimer = System.Diagnostics.Stopwatch.StartNew();
-                                while (!slot.Request.done) Thread.SpinWait(64);
-                                waitTimer.Stop();
-                                Interlocked.Add(ref readerWaitUs, (long)(waitTimer.Elapsed.TotalMilliseconds * 1000));
-
-                                if (slot.Request.hasError)
-                                {
-                                    readbackError = "The GPU readback of a frame failed.";
-                                    rendering = false;
-                                    break;
-                                }
-                            }
-
                             var copyTimer = System.Diagnostics.Stopwatch.StartNew();
                             NativeArray<byte>.Copy(slot.Payload, readerScratch, frameSize);
                             copyTimer.Stop();
@@ -1879,26 +1869,31 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                           $"request {requestMs / pacingFrameCount:F1}ms"
                         : "";
 
-                    // The reader thread's own numbers, per frame it has written. The
-                    // gpu wait is the GPU's cost for a frame -- it no longer shows up on
-                    // the render thread, so it has to be read from here.
+                    // The reader thread's own numbers, per frame it has written, and the
+                    // GPU's turnaround: the time from a frame being drawn to its
+                    // readback landing. That is the GPU's own cost for a frame, and it
+                    // is what the render ends up limited by.
                     string reader = framePipedIndex > 0
-                        ? $", reader gpu wait {readerWaitUs / 1000.0 / framePipedIndex:F1}ms, " +
-                          $"copy {readerCopyUs / 1000.0 / framePipedIndex:F1}ms, " +
+                        ? $", reader copy {readerCopyUs / 1000.0 / framePipedIndex:F1}ms, " +
                           $"write {readerWriteUs / 1000.0 / framePipedIndex:F1}ms"
+                        : "";
+
+                    string gpu = gpuLatencyCount > 0
+                        ? $", gpu latency {gpuLatencyUs / 1000.0 / gpuLatencyCount:F1}ms"
                         : "";
 
                     UnityEngine.Debug.Log(
                         $"Render yield pacing: player loop {avgYieldMs:F1}ms, capture {avgCaptureMs:F1}ms, " +
-                        $"encoder wait {avgWaitMs:F1}ms, interval {YieldInterval()} frames, " +
-                        $"progress every {(avgYieldMs / yieldOverheadBudget):F0}ms{stages}{reader}");
+                        $"pool wait {avgPoolWaitMs:F1}ms, interval {YieldInterval()} frames, " +
+                        $"progress every {(avgYieldMs / yieldOverheadBudget):F0}ms{stages}{reader}{gpu}");
 
                     updateSceneMs = renderMs = requestMs = 0;
                     pacingFrameCount = 0;
 
-                    Interlocked.Exchange(ref readerWaitUs, 0);
                     Interlocked.Exchange(ref readerCopyUs, 0);
                     Interlocked.Exchange(ref readerWriteUs, 0);
+                    Interlocked.Exchange(ref gpuLatencyUs, 0);
+                    Interlocked.Exchange(ref gpuLatencyCount, 0);
                 }
 
                 // Folds the work done since the last yield into the frame-cost estimate,
@@ -1908,9 +1903,9 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                     if (frameYieldIndex > 0)
                     {
                         avgCaptureMs = Smooth(avgCaptureMs, captureTimer.Elapsed.TotalMilliseconds / frameYieldIndex);
-                        avgWaitMs = Smooth(avgWaitMs, encoderWaitTimer.Elapsed.TotalMilliseconds / frameYieldIndex);
+                        avgPoolWaitMs = Smooth(avgPoolWaitMs, poolWaitTimer.Elapsed.TotalMilliseconds / frameYieldIndex);
                     }
-                    encoderWaitTimer.Reset();
+                    poolWaitTimer.Reset();
                     frameYieldIndex = 0;
 
                     UpdateProgress();
@@ -1973,6 +1968,9 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                     }
                 }
 
+                // The frames that have been drawn and whose readback is still out.
+                List<CaptureSlot> inFlight = new();
+
                 // Backpressure: the pool is the only source of frame slots, so waiting
                 // for one to come free is what keeps the producer in step with ffmpeg.
                 // Exactly one slot is rented per loop iteration, and the render thread is
@@ -1981,36 +1979,66 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                 // This is the only place the render thread can block, and it blocks on
                 // the encoder rather than on the GPU: the reader thread hands a slot
                 // back once its bytes have reached the pipe.
-                async Task WaitForSlotAsync()
+                async Task<CaptureSlot> WaitForSlotAsync()
                 {
-                    if (!freeSlots.IsEmpty) return;
-
-                    // Blocking on the encoder is not capture work. Counting it as such
-                    // overstates the cost of a frame, which drags the derived yield
-                    // interval down, and hides whether the render is limited by the GPU
-                    // or by ffmpeg.
-                    captureTimer.Stop();
-                    encoderWaitTimer.Start();
-
-                    while (freeSlots.IsEmpty)
+                    while (true)
                     {
+                        HandOverLandedFrames();
+
+                        if (freeSlots.TryDequeue(out var slot)) return slot;
+
+                        // Waiting for a slot is not capture work. Counting it as such
+                        // overstates the cost of a frame, which drags the derived yield
+                        // interval down. It is the time the render spends waiting on
+                        // the rest of the pipeline -- the reader thread, and through it
+                        // the encoder, or the GPU if the GPU is the one behind.
+                        captureTimer.Stop();
+                        poolWaitTimer.Start();
+
                         await Task.Yield();
+
+                        poolWaitTimer.Stop();
+                        captureTimer.Start();
+
                         UpdateProgress();
                         // A stalled encoder returns no slots, so this is where a
                         // cancel or an ffmpeg crash has to be noticed -- otherwise the
                         // wait never ends.
                         CheckErrors();
                     }
-
-                    encoderWaitTimer.Stop();
-                    captureTimer.Start();
                 }
 
-                CaptureSlot RentSlot()
+                // Hands the frames the GPU has finished with over to the reader thread.
+                //
+                // The GPU works through the queue in order, so the first frame that is
+                // not finished holds up the ones behind it.
+                void HandOverLandedFrames()
                 {
-                    if (!freeSlots.TryDequeue(out var slot))
-                        throw new Exception("Frame slot pool exhausted — WaitForSlotAsync should have blocked before this point.");
-                    return slot;
+                    while (inFlight.Count > 0)
+                    {
+                        CaptureSlot slot = inFlight[0];
+
+                        if (slot.HasRequest && !slot.Request.done) break;
+
+                        if (slot.HasRequest && slot.Request.hasError)
+                        {
+                            readbackError = "The GPU readback of a frame failed.";
+                            rendering = false;
+                            return;
+                        }
+
+                        inFlight.RemoveAt(0);
+
+                        // How long it took for this frame's readback to land after the
+                        // frame was drawn. When the pipeline is saturated this is the
+                        // GPU's turnaround, and it is what the render ends up limited
+                        // by.
+                        double latency = (renderStopwatch.Elapsed.TotalSeconds - slot.IssuedAt) * 1000;
+                        Interlocked.Add(ref gpuLatencyUs, (long)(latency * 1000));
+                        Interlocked.Increment(ref gpuLatencyCount);
+
+                        readerQueue.Enqueue(slot);
+                    }
                 }
 
                 int stride = resolution.x * 3;
@@ -2062,13 +2090,12 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                     updateSceneMs = 0;
                 }
 
-                // The render thread only defines frames. It updates the scene, renders
-                // it and hands the slot to the reader thread; it never waits for the
-                // GPU, so the GPU can be several frames behind without stalling
-                // anything here.
+                // The render thread only defines frames. It updates the scene, draws
+                // it and hands the slot over; it never waits for the GPU, so the GPU can
+                // be many frames behind without stalling anything here.
                 while (frameIndex < totalFrames)
                 {
-                    await WaitForSlotAsync();
+                    CaptureSlot slot = await WaitForSlotAsync();
 
                     UpdateScene(frameIndex);
 
@@ -2080,8 +2107,6 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                     _Camera.Render();
                     renderTimer.Stop();
                     renderMs += renderTimer.Elapsed.TotalMilliseconds;
-
-                    CaptureSlot slot = RentSlot();
 
                     if (useAsyncReadback)
                     {
@@ -2116,7 +2141,8 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                         slot.HasRequest = false;
                     }
 
-                    slotQueue.Enqueue(slot);
+                    slot.IssuedAt = renderStopwatch.Elapsed.TotalSeconds;
+                    inFlight.Add(slot);
 
                     frameIndex++;
                     frameYieldIndex++;
@@ -2128,6 +2154,16 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                     {
                         await YieldToPlayerLoop();
                     }
+                }
+
+                // Everything that was drawn still has to reach the pipe.
+                while (inFlight.Count > 0)
+                {
+                    HandOverLandedFrames();
+
+                    if (inFlight.Count == 0) break;
+
+                    await Task.Yield();
                 }
 
                 // Close the input stream to signal end of video data
@@ -2445,6 +2481,10 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
         public NativeArray<byte>         Payload;
         public AsyncGPUReadbackRequest  Request;
         public bool                      HasRequest;
+
+        // When the frame was drawn, so the GPU's turnaround can be measured when the
+        // readback lands.
+        public double                    IssuedAt;
     }
 
     public enum VideoQualityMode
