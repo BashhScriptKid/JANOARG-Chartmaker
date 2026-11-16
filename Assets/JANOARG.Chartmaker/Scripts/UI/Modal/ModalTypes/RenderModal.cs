@@ -1317,6 +1317,11 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
             // cleanup below rather than left to the garbage collector.
             var allSlots = new List<CaptureSlot>();
 
+            // The thread that copies the frames out and writes them to the pipe. It is
+            // held here so the cleanup below can wait for it on the paths that do not
+            // go through the normal end of the render.
+            Thread readerThread = null;
+
             var chartmaker = Behaviors.Chartmaker.Chartmaker.main;
             var loaderPanel = chartmaker.LoaderPanel;
 
@@ -1738,7 +1743,7 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                 long gpuLatencyUs = 0;
                 int gpuLatencyCount = 0;
 
-                var readerThread = new Thread(() =>
+                readerThread = new Thread(() =>
                 {
                     while (rendering || !readerQueue.IsEmpty)
                     {
@@ -2246,6 +2251,11 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                 QualitySettings.vSyncCount = previousVSyncCount;
 
                 KillFFmpegProcess();
+
+                // Killing ffmpeg closes the pipe, which breaks the reader thread out
+                // of its write. Waiting for it here keeps it from touching the slot
+                // buffers after they are released below.
+                readerThread?.Join(2000);
 
                 loaderPanel.SetNoCancelButton();
                 chartmaker.Loader.SetActive(false);
