@@ -2027,9 +2027,27 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
 
                         if (slot.HasRequest && slot.Request.hasError)
                         {
-                            readbackError = "The GPU readback of a frame failed.";
-                            rendering = false;
-                            return;
+                            // The async readback did not work for this frame, so the
+                            // whole render falls back to synchronous ReadPixels from
+                            // here on. The frame itself is recovered the same way --
+                            // the target still holds its content, and it has not been
+                            // redrawn since.
+                            UnityEngine.Debug.LogWarning("Async GPU readback failed; falling back to synchronous ReadPixels for the remainder of this render.");
+                            useAsyncReadback = false;
+
+                            try
+                            {
+                                RenderTexture.active = slot.PendingTarget;
+                                tex.ReadPixels(rectConfig, 0, 0);
+                                FillSlotFromTexture(slot, tex);
+                                slot.HasRequest = false;
+                            }
+                            catch (Exception e)
+                            {
+                                readbackError = "The GPU readback of a frame failed: " + e.Message;
+                                rendering = false;
+                                return;
+                            }
                         }
 
                         inFlight.RemoveAt(0);
@@ -2132,6 +2150,7 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                         // memory nobody holds a reference to any more.
                         if (!slot.Payload.Equals(payload)) payload.Dispose();
 
+                        slot.PendingTarget = target;
                         slot.HasRequest = true;
                     }
                     else
@@ -2143,6 +2162,7 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                         tex.ReadPixels(rectConfig, 0, 0);
                         FillSlotFromTexture(slot, tex);
 
+                        slot.PendingTarget = target;
                         slot.HasRequest = false;
                     }
 
@@ -2491,6 +2511,10 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
         public NativeArray<byte>         Payload;
         public AsyncGPUReadbackRequest  Request;
         public bool                      HasRequest;
+
+        // The target the frame was drawn into, so a failed async readback can be
+        // re-read synchronously instead of the render having to be abandoned.
+        public RenderTexture            PendingTarget;
 
         // When the frame was drawn, so the GPU's turnaround can be measured when the
         // readback lands.
