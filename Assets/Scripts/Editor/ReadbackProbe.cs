@@ -34,6 +34,65 @@ public static class ReadbackProbe
         return rt;
     }
 
+
+    static void Check(string label, RenderTexture rt, Camera cam)
+    {
+        int W = rt.width, H = rt.height;
+        int failures = 0;
+        int total = 0;
+
+        for (int i = 0; i < 32; i++)
+        {
+            cam.Render();
+
+            var payload = new NativeArray<byte>(W * H * 3, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
+            var req = AsyncGPUReadback.RequestIntoNativeArray(ref payload, rt, 0);
+            req.WaitForCompletion();
+            total++;
+            if (req.hasError) failures++;
+            payload.Dispose();
+        }
+
+        Debug.Log($"PROBE {label}: {failures}/{total} failures ({W}x{H} sRGB {rt.format})");
+    }
+
+
+    public static void Run3()
+    {
+        Debug.Log($"PROBE supportsAsyncGPUReadback={SystemInfo.supportsAsyncGPUReadback}");
+        Debug.Log($"PROBE graphicsDeviceType={SystemInfo.graphicsDeviceType}");
+        Debug.Log($"PROBE graphicsMemorySize={SystemInfo.graphicsMemorySize}MB");
+        Debug.Log($"PROBE maxTextureSize={SystemInfo.maxTextureSize}");
+        Debug.Log($"PROBE npotSupport={SystemInfo.npotSupport}");
+
+        EditorApplication.Exit(0);
+    }
+
+    public static void Run2()
+    {
+        int w = 1920, h = 1080;
+
+        var rt = new RenderTexture(w, h, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB);
+        rt.Create();
+
+        var go = new GameObject("probe cam");
+        var cam = go.AddComponent<Camera>();
+        cam.targetTexture = rt;
+        cam.clearFlags = CameraClearFlags.SolidColor;
+        cam.backgroundColor = new Color(0.3f, 0.4f, 0.5f);
+        cam.rect = new Rect(0, 0, w, h);
+
+        Check("first pass", rt, cam);
+
+        // Once more after the first pass, to see if it is intermittent.
+        Check("second pass", rt, cam);
+
+        UnityEngine.Object.DestroyImmediate(go);
+        rt.Release();
+
+        EditorApplication.Exit(0);
+    }
+
     public static void Run()
     {
         const int W = 64, H = 64;
@@ -46,7 +105,7 @@ public static class ReadbackProbe
         camA.Render();
 
         var payload = new NativeArray<byte>(FRAME, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
-        var req = AsyncGPUReadback.RequestIntoNativeArray(ref payload, rtA, 0, GraphicsFormat.R8G8B8_UNorm);
+        var req = AsyncGPUReadback.RequestIntoNativeArray(ref payload, rtA, 0);
         req.WaitForCompletion();
 
         Debug.Log($"PROBE requestIntoNativeArray: hasError={req.hasError} len={payload.Length}");
@@ -81,15 +140,15 @@ public static class ReadbackProbe
         // readbacks are still in flight when A is drawn into a second time.
         camA.backgroundColor = new Color(0f, 0f, 1f);
         camA.Render();
-        var reqA = AsyncGPUReadback.RequestIntoNativeArray(ref slotA, rtA, 0, GraphicsFormat.R8G8B8_UNorm);
+        var reqA = AsyncGPUReadback.RequestIntoNativeArray(ref slotA, rtA, 0);
 
         camB.backgroundColor = new Color(0f, 1f, 0f);
         camB.Render();
-        var reqB = AsyncGPUReadback.RequestIntoNativeArray(ref slotB, rtB, 0, GraphicsFormat.R8G8B8_UNorm);
+        var reqB = AsyncGPUReadback.RequestIntoNativeArray(ref slotB, rtB, 0);
 
         camA.backgroundColor = new Color(1f, 1f, 0f);
         camA.Render();
-        var reqC = AsyncGPUReadback.RequestIntoNativeArray(ref slotC, rtA, 0, GraphicsFormat.R8G8B8_UNorm);
+        var reqC = AsyncGPUReadback.RequestIntoNativeArray(ref slotC, rtA, 0);
 
         reqA.WaitForCompletion();
         reqB.WaitForCompletion();
@@ -109,7 +168,7 @@ public static class ReadbackProbe
 
         // --- 3. Copying the payload out from a worker thread ---
         var slotD = new NativeArray<byte>(FRAME, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
-        var reqD = AsyncGPUReadback.RequestIntoNativeArray(ref slotD, rtB, 0, GraphicsFormat.R8G8B8_UNorm);
+        var reqD = AsyncGPUReadback.RequestIntoNativeArray(ref slotD, rtB, 0);
 
         var scratch = new byte[FRAME];
         Exception workerError = null;

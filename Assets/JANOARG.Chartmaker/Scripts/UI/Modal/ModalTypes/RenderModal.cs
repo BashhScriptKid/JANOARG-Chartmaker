@@ -1447,7 +1447,7 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                 }
 
                 // Use RGB24 format for direct byte access - no alpha channel needed
-                tex = new Texture2D(resolution.x, resolution.y, TextureFormat.RGB24, false);
+                tex = new Texture2D(resolution.x, resolution.y, TextureFormat.RGBA32, false);
                 Rect rectConfig = new(0, 0, resolution.x, resolution.y);
 
                 // Setup output path
@@ -1606,7 +1606,22 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
 
                 string frameRateArg = frameRate.ToString(invariant);
 
-                string ffmpegArgs = $"-f rawvideo -pix_fmt rgb24 -s {resolution.x}x{resolution.y} -r {frameRateArg} -i pipe:0 " +
+                // The pipe carries the readback's native 4-byte layout rather than
+                // packed RGB. Explicitly requesting an RGB8 readback from an ARGB32
+                // target is a driver-side format conversion, and both D3D11 and Mesa
+                // reject it -- the request comes back with hasError and the render
+                // falls back to the slow synchronous path. Native-format readbacks
+                // are accepted everywhere, and ffmpeg converts the channels for free
+                // on its own threads.
+                // The device also dictates the channel order: D3D and Metal store
+                // ARGB32 as BGRA in memory, GL and Vulkan as RGBA.
+                bool bgraSource =
+                    SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.Direct3D11 ||
+                    SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.Direct3D12 ||
+                    SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.Metal;
+                string pipePixFmt = bgraSource ? "bgra" : "rgba";
+
+                string ffmpegArgs = $"-f rawvideo -pix_fmt {pipePixFmt} -s {resolution.x}x{resolution.y} -r {frameRateArg} -i pipe:0 " +
                                     audioInputArgs +
                                     $"-map 0:v -map 1:a " +
                                     // vflip puts the raw bytes the right way up. Unity's readback
@@ -1700,7 +1715,7 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                 // pool size doubles as the queue depth -- the producer stalls on an
                 // empty free list, and a slot can never be refilled while a queued
                 // frame still points at it.
-                int frameSize = resolution.x * resolution.y * 3; // RGB24 = 3 bytes per pixel
+                int frameSize = resolution.x * resolution.y * 4; // native readback layout = 4 bytes per pixel
 
                 // Enough slack to ride out encoder hiccups without pinning gigabytes:
                 // 16 slots is about 100 MB at 1080p. Larger resolutions shrink the
@@ -2064,8 +2079,6 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                     }
                 }
 
-                int stride = resolution.x * 3;
-
                 // Fills a slot from the texture, for the synchronous fallback path.
                 //
                 // ReadPixels reads the active render target into the texture, which has
@@ -2078,16 +2091,22 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                     // the byte view of the texture's own memory instead.
                     NativeArray<byte> raw = texture.GetRawTextureData<byte>();
 
-                    if (raw.Length == slot.Payload.Length)
-                        NativeArray<byte>.Copy(raw, slot.Payload);
-                    else
+                    if (bgraSource)
                     {
-                        // The texture's raw data and the slot disagree on their layout,
-                        // so take the rows one at a time. Only reached on the
-                        // synchronous fallback path.
-                        for (int y = 0; y < resolution.y; y++)
-                            NativeArray<byte>.Copy(raw, y * stride, slot.Payload, y * stride, stride);
+                        // ReadPixels always hands back RGBA-ordered bytes, while the
+                        // pipe expects the device's native BGRA order, so swap the
+                        // channels over. Alpha is forced opaque; the encoder ignores
+                        // it either way.
+                        for (int i = 0; i < raw.Length; i += 4)
+                        {
+                            slot.Payload[i]     = raw[i + 2];
+                            slot.Payload[i + 1] = raw[i + 1];
+                            slot.Payload[i + 2] = raw[i];
+                            slot.Payload[i + 3] = 255;
+                        }
                     }
+                    else
+                        NativeArray<byte>.Copy(raw, slot.Payload);
                 }
 
                 // The target a frame is rendered into. Alternating between two of them
@@ -2141,7 +2160,12 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                         var payload = slot.Payload;
 
                         requestTimer.Restart();
-                        slot.Request = AsyncGPUReadback.RequestIntoNativeArray(ref slot.Payload, target, 0, GraphicsFormat.R8G8B8_UNorm);
+                        // Native format, no explicit conversion: asking for a packed
+                        // RGB layout here is a driver-side conversion that D3D11 and
+                        // Mesa reject outright. The target is ARGB32, so the payload
+                        // comes back in 4-byte BGRA (D3D/Metal) or RGBA (GL/Vulkan)
+                        // order, which is what the pipe is declared as.
+                        slot.Request = AsyncGPUReadback.RequestIntoNativeArray(ref slot.Payload, target, 0);
                         requestTimer.Stop();
                         requestMs += requestTimer.Elapsed.TotalMilliseconds;
 
