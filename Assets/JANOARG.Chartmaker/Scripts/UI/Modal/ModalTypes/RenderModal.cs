@@ -2065,6 +2065,16 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                             }
                         }
 
+                        if (slot.HasRequest)
+                        {
+                            // The request's buffer is only valid while the request
+                            // itself is, so pull the frame out here on the render
+                            // thread; from here on the reader thread treats the slot
+                            // like any other frame.
+                            NativeArray<byte> data = slot.Request.GetData<byte>();
+                            NativeArray<byte>.Copy(data, slot.Payload);
+                        }
+
                         inFlight.RemoveAt(0);
 
                         // How long it took for this frame's readback to land after the
@@ -2152,27 +2162,18 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
 
                     if (useAsyncReadback)
                     {
-                        // The payload is a NativeArray this code owns rather than the
-                        // engine's per-request buffer, so it stays valid until the slot
-                        // is recycled. That is what lets the reader thread take the
-                        // frame away from here instead of the payload having to be
-                        // copied out before the next request goes out.
-                        var payload = slot.Payload;
-
                         requestTimer.Restart();
-                        // Native format, no explicit conversion: asking for a packed
-                        // RGB layout here is a driver-side conversion that D3D11 and
-                        // Mesa reject outright. The target is ARGB32, so the payload
-                        // comes back in 4-byte BGRA (D3D/Metal) or RGBA (GL/Vulkan)
-                        // order, which is what the pipe is declared as.
-                        slot.Request = AsyncGPUReadback.RequestIntoNativeArray(ref slot.Payload, target, 0);
+                        // Plain Request with no explicit format. Two other variants
+                        // both fail in players: an explicit packed-RGB readback is a
+                        // driver-side conversion that D3D11 and Mesa reject outright,
+                        // and RequestIntoNativeArray silently returns a default
+                        // (0x0) request -- it only works in the editor. The callback
+                        // form is accepted everywhere; the frame lands in the
+                        // request's own buffer, which HandOverLandedFrames copies
+                        // into the slot once it is done.
+                        slot.Request = AsyncGPUReadback.Request(target, 0);
                         requestTimer.Stop();
                         requestMs += requestTimer.Elapsed.TotalMilliseconds;
-
-                        // The buffer is the right size, so this should not happen -- but
-                        // if the request ever replaced it, the old one would be native
-                        // memory nobody holds a reference to any more.
-                        if (!slot.Payload.Equals(payload)) payload.Dispose();
 
                         slot.PendingTarget = target;
                         slot.HasRequest = true;
