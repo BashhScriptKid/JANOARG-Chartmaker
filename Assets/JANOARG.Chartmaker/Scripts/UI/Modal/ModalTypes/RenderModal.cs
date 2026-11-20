@@ -1309,18 +1309,13 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
             string songPcmPath = null;
             string mixedAudioPath = null;
 
-            Texture2D tex = null;
             RenderTexture rtex = null;
-            RenderTexture rtexAlt = null;
+            Material packMat = null;
 
-            // The slot buffers are native memory, so they are released by hand in the
-            // cleanup below rather than left to the garbage collector.
-            var allSlots = new List<CaptureSlot>();
-
-            // The thread that copies the frames out and writes them to the pipe. It is
-            // held here so the cleanup below can wait for it on the paths that do not
-            // go through the normal end of the render.
-            Thread readerThread = null;
+            // Owns the per-frame pack targets and readback buffers (native memory) and the
+            // thread that writes to the pipe. It is released in the cleanup below rather
+            // than left to the garbage collector.
+            FramePipeline pipe = null;
 
             var chartmaker = Behaviors.Chartmaker.Chartmaker.main;
             var loaderPanel = chartmaker.LoaderPanel;
@@ -1348,6 +1343,13 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
             bool chartmakerCanvasWasEnabled = chartmaker.ChartmakerCanvas.enabled;
 
             bool cancelFlag = false;
+
+            // The render retargets and reconfigures the editor's camera, so the cleanup
+            // below has to put all of it back, including after a cancel or an error.
+            bool cameraWasEnabled = _Camera.enabled;
+            Rect cameraRect = _Camera.rect;
+            float cameraFov = _Camera.fieldOfView;
+            int originalAntiAliasing = QualitySettings.antiAliasing;
 
             // Every progress update in the capture loop costs a full Unity frame, since
             // an awaited continuation resumes on the next player loop pass -- and with
@@ -1418,37 +1420,40 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                 string audioFormatArg = Prefs.AudioEncoder;
                 string extensionArg = ((MediaFormat)Prefs.OutputType).ToString();
 
-                // Setup camera and render texture
+                // Setup camera and render target
                 //
-                // Two targets are used and alternated between frames. A readback of
-                // one of them stays in flight while the next frame is rendered into
-                // the other, so the GPU is never left idle waiting for the CPU to
-                // copy the previous frame out. Reading a target and rendering into
-                // it at the same time is what the alternation avoids.
-                int originalAntiAliasing;
+                // The scene is drawn into one shared target. The pack pass reads it in GPU
+                // command order and writes into the frame's own target (see FramePipeline),
+                // so this one can be redrawn as soon as the blit is issued: nothing is ever
+                // read back from it.
                 try
                 {
-                    originalAntiAliasing = QualitySettings.antiAliasing;
                     QualitySettings.antiAliasing = Prefs.AntiAliasing;
 
-                    rtex    = new RenderTexture(resolution.x, resolution.y, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB);
-                    rtexAlt = new RenderTexture(resolution.x, resolution.y, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB);
-
-                    _Camera.targetTexture = rtex;
-                    _Camera.rect = new Rect(0, 0, resolution.x, resolution.y);
-                    _Camera.fieldOfView = fov;
-
+                    // MSAA is a property of the target; targets only take 1/2/4/8.
+                    rtex = new RenderTexture(resolution.x, resolution.y, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB)
+                    {
+                        antiAliasing = Mathf.Clamp(Prefs.AntiAliasing, 1, 8),
+                        filterMode = FilterMode.Point,
+                    };
                     rtex.Create();
-                    rtexAlt.Create();
+
+                    Shader packShader = Resources.Load<Shader>("Shaders/I420Pack");
+                    if (packShader == null || !packShader.isSupported)
+                        throw new Exception("The I420 pack shader is missing or not supported on this device");
+                    packMat = new Material(packShader);
+
+                    // Only the manual Render() calls below should draw. Left enabled, the
+                    // camera also draws a full extra copy of the scene to the window on
+                    // every player loop pass.
+                    _Camera.enabled = false;
+                    _Camera.rect = new Rect(0, 0, 1, 1); // normalised, not pixels
+                    _Camera.fieldOfView = fov;
                 }
                 catch (Exception e)
                 {
                     throw new Exception("Failed to create render texture: " + e.Message);
                 }
-
-                // Use RGB24 format for direct byte access - no alpha channel needed
-                tex = new Texture2D(resolution.x, resolution.y, TextureFormat.RGBA32, false);
-                Rect rectConfig = new(0, 0, resolution.x, resolution.y);
 
                 // Setup output path
                 string folder = Helper.GetRenderFolder();
@@ -1606,31 +1611,24 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
 
                 string frameRateArg = frameRate.ToString(invariant);
 
-                // The pipe carries the readback's native 4-byte layout rather than
-                // packed RGB. Explicitly requesting an RGB8 readback from an ARGB32
-                // target is a driver-side format conversion, and both D3D11 and Mesa
-                // reject it -- the request comes back with hasError and the render
-                // falls back to the slow synchronous path. Native-format readbacks
-                // are accepted everywhere, and ffmpeg converts the channels for free
-                // on its own threads.
-                // The device also dictates the channel order: D3D and Metal store
-                // ARGB32 as BGRA in memory, GL and Vulkan as RGBA.
+                // The pipe carries finished yuv420p frames: the pack shader does the
+                // colour conversion and the row order on the GPU, so ffmpeg needs neither
+                // a vflip nor an rgb -> yuv conversion. The pack shader writes four stream
+                // bytes per ARGB32 texel, and the device decides which memory order that
+                // is: D3D and Metal store ARGB32 as BGRA, GL and Vulkan as RGBA.
                 bool bgraSource =
                     SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.Direct3D11 ||
                     SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.Direct3D12 ||
                     SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.Metal;
-                string pipePixFmt = bgraSource ? "bgra" : "rgba";
 
-                string ffmpegArgs = $"-f rawvideo -pix_fmt {pipePixFmt} -s {resolution.x}x{resolution.y} -r {frameRateArg} -i pipe:0 " +
+                string ffmpegArgs = $"-f rawvideo -pix_fmt yuv420p -s {resolution.x}x{resolution.y} -r {frameRateArg} -i pipe:0 " +
                                     audioInputArgs +
                                     $"-map 0:v -map 1:a " +
-                                    // vflip puts the raw bytes the right way up. Unity's readback
-                                    // is bottom-up (row 0 is the bottom of the image) and rawvideo
-                                    // expects the opposite, so the flip has to happen somewhere.
-                                    // Doing it here rather than in the capture loop keeps a
-                                    // full-frame copy per frame off the render thread, and it
-                                    // runs on ffmpeg's own threads instead.
-                                    $"-vcodec {videoFormatArg} -vf vflip,format=rgb24 -pix_fmt yuv420p -acodec {audioFormatArg} " +
+                                    // The frames are BT.709 limited range, so say so rather than
+                                    // leave players to guess.
+                                    $"-vcodec {videoFormatArg} -pix_fmt yuv420p " +
+                                    "-colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv " +
+                                    $"-acodec {audioFormatArg} " +
                                     presetOption +
                                     $"{videoQualityOptions} {audioQualityOptions} " +
                                     $"-r {frameRateArg} -fps_mode cfr " +
@@ -1675,178 +1673,23 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                 });
 
                 float frameOrigin = timeRange.x;
-                int frameIndex = 0;
-                int framePipedIndex = 0;
-                int frameYieldIndex = 0;
-
-                // Yield pacing. Handing the main thread back to Unity costs a whole
-                // player loop, so progress updates are bought with render time. Rather
-                // than guess that price it gets measured: the cost of one yield and the
-                // cost of one captured frame, both smoothed, feed YieldInterval() below.
-                // This is the only knob -- the share of render time spent on yields.
-                const double yieldOverheadBudget = 0.05;
-                var captureTimer = System.Diagnostics.Stopwatch.StartNew();
-                var yieldTimer = new System.Diagnostics.Stopwatch();
-                var poolWaitTimer = new System.Diagnostics.Stopwatch();
-                double avgCaptureMs = 0;
-                double avgYieldMs = 0;
-                double avgPoolWaitMs = 0;
-                double lastPacingLogSec = 0;
-
-                var updateSceneTimer = new System.Diagnostics.Stopwatch();
-                var renderTimer = new System.Diagnostics.Stopwatch();
-                var requestTimer = new System.Diagnostics.Stopwatch();
-                double updateSceneMs = 0, renderMs = 0, requestMs = 0;
-                int pacingFrameCount = 0;
 
                 loaderPanel.ProgressLabel.text = $"Streaming frames... (0/{totalFrames})";
 
-                ConcurrentQueue<CaptureSlot> readerQueue = new();
-                bool rendering = true;
-                bool brokenPipe = false;
-                Exception pipeError = null;
-                string readbackError = null;
-
-                // Frames are recycled through a fixed pool of slots rather than
-                // allocated per frame. A slot belongs to exactly one stage at a time:
-                // the free list, the render thread filling it, the in flight list, the
-                // reader queue, or the reader thread writing it out. The reader thread
-                // only hands a slot back once its bytes have reached the pipe, so the
-                // pool size doubles as the queue depth -- the producer stalls on an
-                // empty free list, and a slot can never be refilled while a queued
-                // frame still points at it.
-                int frameSize = resolution.x * resolution.y * 4; // native readback layout = 4 bytes per pixel
-
-                // Enough slack to ride out encoder hiccups without pinning gigabytes:
-                // 16 slots is about 100 MB at 1080p. Larger resolutions shrink the
-                // pool to stay inside the memory budget, down to a floor of two so the
-                // readback and the pipe can still overlap.
+                // Every frame holds a packed target on the GPU and an equal buffer in
+                // native memory, about 3 MB each at 1080p. Enough of them to ride out
+                // encoder hiccups, held inside a share of system memory.
                 long framebufferLimit = 2_000_000_000;
                 if (SystemInfo.systemMemorySize > 0) framebufferLimit = Math.Min(
                     framebufferLimit,
                     SystemInfo.systemMemorySize * 1_048_576L / 5 // 20% of system's memory
                 );
-                int poolSize = (int)Math.Clamp(framebufferLimit / frameSize, 2, 16);
+                int poolSize = (int)Math.Clamp(framebufferLimit / FramePipeline.BufferBytes(resolution.x, resolution.y), 4, 12);
+                const int maxInFlight = 4;
 
-                ConcurrentQueue<CaptureSlot> freeSlots = new();
-                for (int i = 0; i < poolSize; i++)
-                {
-                    var slot = new CaptureSlot();
-                    slot.Payload = new NativeArray<byte>(frameSize, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
-
-                    allSlots.Add(slot);
-                    freeSlots.Enqueue(slot);
-                }
-
-                // The reader thread owns everything past the readback: it copies the
-                // frame out and writes it to the pipe. The render thread never touches
-                // the frame's bytes.
-                //
-                // The GPU's completion flag can only be read from the render thread,
-                // so the render thread is the one that notices a frame has landed and
-                // hands it over. What it does not do is wait for the GPU: the frames
-                // are read back into slots that stay checked out until the reader
-                // thread is done with them, so the GPU can be many frames behind
-                // before anything here has to wait for it.
-                //
-                // The copy lands in a single scratch buffer that the reader thread
-                // reuses for every frame, so the frames are not buffered twice.
-                byte[] readerScratch = new byte[frameSize];
-
-                long readerCopyUs = 0;
-                long readerWriteUs = 0;
-                long gpuLatencyUs = 0;
-                int gpuLatencyCount = 0;
-
-                readerThread = new Thread(() =>
-                {
-                    while (rendering || !readerQueue.IsEmpty)
-                    {
-                        if (!readerQueue.TryDequeue(out var slot))
-                        {
-                            Thread.Sleep(1);
-                            continue;
-                        }
-
-                        try
-                        {
-                            var copyTimer = System.Diagnostics.Stopwatch.StartNew();
-                            NativeArray<byte>.Copy(slot.Payload, readerScratch, frameSize);
-                            copyTimer.Stop();
-                            Interlocked.Add(ref readerCopyUs, (long)(copyTimer.Elapsed.TotalMilliseconds * 1000));
-
-                            var writeTimer = System.Diagnostics.Stopwatch.StartNew();
-                            ffmpegInputStream.Write(readerScratch, 0, frameSize);
-                            ffmpegInputStream.Flush();
-                            writeTimer.Stop();
-                            Interlocked.Add(ref readerWriteUs, (long)(writeTimer.Elapsed.TotalMilliseconds * 1000));
-
-                            framePipedIndex++;
-                        }
-                        catch (Exception e)
-                        {
-                            pipeError = e;
-                            brokenPipe = true;
-                            rendering = false;
-                            break;
-                        }
-                        finally
-                        {
-                            // Only safe to recycle once the bytes are in the pipe.
-                            freeSlots.Enqueue(slot);
-                        }
-                    }
-
-                    if (!rendering)
-                        ffmpegInputStream.Close();
-                });
-
-                readerThread.Start();
-
-
-                // Async GPU readback hides PCI transfer latency by overlapping the
-                // readback of frame N with the scene update and render of frame N+1.
-                // Falls back to synchronous ReadPixels on APIs that don't support it
-                // (OpenGL ES — Android builds).
-                bool useAsyncReadback = SystemInfo.supportsAsyncGPUReadback;
-
-                {
-                    // One-shot diagnostics for the async readback path. The readback
-                    // works in the editor but has failed in every player so far, and
-                    // guessing at the cause has not narrowed it down -- these two
-                    // probes bracket it instead: a minimal 4x4 target and one that
-                    // matches the real render targets exactly. If even the tiny one
-                    // errors, the player rejects readbacks wholesale; if only the
-                    // big one does, it is something about the target's setup.
-                    void ReadbackProbe(string label, int w, int h, int depth)
-                    {
-                        RenderTexture probe = new(w, h, depth, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB);
-                        probe.Create();
-                        RenderTexture.active = probe;
-                        GL.Clear(false, true, new Color(0.25f, 0.5f, 0.75f));
-                        AsyncGPUReadbackRequest req = AsyncGPUReadback.Request(probe, 0);
-                        req.WaitForCompletion();
-                        UnityEngine.Debug.Log($"[AsyncReadbackProbe] {label}: hasError={req.hasError} size={req.width}x{req.height} layers={req.layerCount} device={SystemInfo.graphicsDeviceType} supported={SystemInfo.supportsAsyncGPUReadback}");
-                        RenderTexture.active = null;
-                        probe.Release();
-                        Destroy(probe);
-                    }
-
-                    if (useAsyncReadback)
-                    {
-                        ReadbackProbe("4x4 no depth", 4, 4, 0);
-                        ReadbackProbe("4x4 depth 24", 4, 4, 24);
-                        ReadbackProbe("full-size no depth", resolution.x, resolution.y, 0);
-                        ReadbackProbe("full-size with depth", resolution.x, resolution.y, 24);
-                    }
-                }
-
-                // Shared helpers used by both paths.
-                //
-                // Writing to a TMP label rebuilds its mesh, and the capture loop can
-                // reach this thousands of times over a render -- the encoder-wait loop
-                // alone calls it once per player loop pass. Ten times a second is
-                // enough for the bar to look alive and cheap enough to be free.
+                // Writing to a TMP label rebuilds its mesh, and the capture loop reaches
+                // this every player loop pass. Ten times a second is enough for the bar
+                // to look alive and cheap enough to be free.
                 double lastProgressUpdate = -1;
                 void UpdateProgress()
                 {
@@ -1854,93 +1697,11 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                     if (lastProgressUpdate >= 0 && now - lastProgressUpdate < 0.1) return;
                     lastProgressUpdate = now;
 
-                    UpdateETAProgress(framePipedIndex, totalFrames);
-                    loaderPanel.ActionLabel.text = $"Rendering... ({framePipedIndex} / {totalFrames})";
+                    int piped = pipe?.Written ?? 0;
+                    UpdateETAProgress(piped, totalFrames);
+                    loaderPanel.ActionLabel.text = $"Rendering... ({piped} / {totalFrames})";
                     loaderPanel.ProgressLabel.text = _EtaString;
-                    loaderPanel.ProgressBar.value = (float)framePipedIndex / totalFrames;
-                }
-
-                static double Smooth(double average, double sample)
-                    => average <= 0 ? sample : average + 0.2 * (sample - average);
-
-                // Captured frames to run between progress updates, from the measured
-                // cost of a yield (C) and of a captured frame (W). Holding yields to a
-                // share p of total time means p = C / (N*W + C), so N = (C/W)(1-p)/p.
-                //
-                // Substituting back, the interval between updates comes out at C/p with
-                // W cancelling: how responsive the UI can be depends on what a player
-                // loop costs, not on how fast the render is. Tightening N alone only
-                // trades throughput away at an exchange rate C sets.
-                //
-                // The fallback applies until both costs have a sample.
-                int YieldInterval()
-                {
-                    if (avgCaptureMs <= 0 || avgYieldMs <= 0) return 10;
-                    return (int)Math.Clamp(Math.Round(
-                        avgYieldMs / avgCaptureMs * (1 - yieldOverheadBudget) / yieldOverheadBudget), 1, 240);
-                }
-
-                // Reported every few seconds rather than only at the end, so the pacing
-                // can be read off a render that gets cancelled part way through.
-                void LogPacing()
-                {
-                    string stages = pacingFrameCount > 0
-                        ? $", update {updateSceneMs / pacingFrameCount:F1}ms, render {renderMs / pacingFrameCount:F1}ms, " +
-                          $"request {requestMs / pacingFrameCount:F1}ms"
-                        : "";
-
-                    // The reader thread's own numbers, per frame it has written, and the
-                    // GPU's turnaround: the time from a frame being drawn to its
-                    // readback landing. That is the GPU's own cost for a frame, and it
-                    // is what the render ends up limited by.
-                    string reader = framePipedIndex > 0
-                        ? $", reader copy {readerCopyUs / 1000.0 / framePipedIndex:F1}ms, " +
-                          $"write {readerWriteUs / 1000.0 / framePipedIndex:F1}ms"
-                        : "";
-
-                    string gpu = gpuLatencyCount > 0
-                        ? $", gpu latency {gpuLatencyUs / 1000.0 / gpuLatencyCount:F1}ms"
-                        : "";
-
-                    UnityEngine.Debug.Log(
-                        $"Render yield pacing: player loop {avgYieldMs:F1}ms, capture {avgCaptureMs:F1}ms, " +
-                        $"pool wait {avgPoolWaitMs:F1}ms, interval {YieldInterval()} frames, " +
-                        $"progress every {(avgYieldMs / yieldOverheadBudget):F0}ms{stages}{reader}{gpu}");
-
-                    updateSceneMs = renderMs = requestMs = 0;
-                    pacingFrameCount = 0;
-
-                    Interlocked.Exchange(ref readerCopyUs, 0);
-                    Interlocked.Exchange(ref readerWriteUs, 0);
-                    Interlocked.Exchange(ref gpuLatencyUs, 0);
-                    Interlocked.Exchange(ref gpuLatencyCount, 0);
-                }
-
-                // Folds the work done since the last yield into the frame-cost estimate,
-                // gives Unity its player loop, and times what that loop cost.
-                async Task YieldToPlayerLoop()
-                {
-                    if (frameYieldIndex > 0)
-                    {
-                        avgCaptureMs = Smooth(avgCaptureMs, captureTimer.Elapsed.TotalMilliseconds / frameYieldIndex);
-                        avgPoolWaitMs = Smooth(avgPoolWaitMs, poolWaitTimer.Elapsed.TotalMilliseconds / frameYieldIndex);
-                    }
-                    poolWaitTimer.Reset();
-                    frameYieldIndex = 0;
-
-                    UpdateProgress();
-
-                    yieldTimer.Restart();
-                    await Task.Yield();
-                    avgYieldMs = Smooth(avgYieldMs, yieldTimer.Elapsed.TotalMilliseconds);
-
-                    if (renderStopwatch.Elapsed.TotalSeconds - lastPacingLogSec >= 5)
-                    {
-                        lastPacingLogSec = renderStopwatch.Elapsed.TotalSeconds;
-                        LogPacing();
-                    }
-
-                    captureTimer.Restart();
+                    loaderPanel.ProgressBar.value = (float)piped / totalFrames;
                 }
 
                 void UpdateScene(int idx)
@@ -1957,272 +1718,66 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                     float sec  = time >= 0f ? audioTime : time;
                     float beat = chartmaker.CurrentSong.Timing.ToBeat(sec);
 
-                    updateSceneTimer.Restart();
                     playerView.UpdateObjects(sec, beat);
-                    updateSceneTimer.Stop();
-                    updateSceneMs += updateSceneTimer.Elapsed.TotalMilliseconds;
+                }
+
+                // Draws frame idx into the shared target. FramePipeline calls this once
+                // per frame, right before it packs the result.
+                void RenderFrame(int idx)
+                {
+                    UpdateScene(idx);
+                    RenderTexture.active = rtex;
+                    _Camera.targetTexture = rtex;
+                    _Camera.Render();
+                    _Camera.targetTexture = null;
+                    RenderTexture.active = null;
                 }
 
                 void CheckErrors()
                 {
+                    if (cancelFlag) throw new TaskCanceledException("Cancelled");
                     if (FFmpegProcess.HasExited)
-                    {
-                        rendering = false;
                         throw new Exception("FFmpeg process ended prematurely. Your copy of FFmpeg might not support the selected encoders.");
-                    }
-                    if (readbackError != null)
-                    {
-                        rendering = false;
-                        throw new Exception(readbackError);
-                    }
-                    if (brokenPipe)
-                    {
-                        Exception e = new TaskCanceledException($"Broken pipe to FFmpeg - it may have crashed: \n{pipeError.Message} \n\nTry using another configuration?");
-                        ThrowRenderModal(e, rtex, tex);
-                        throw e;
-                    }
-                    if (cancelFlag)
-                    {
-                        rendering = false;
-                        throw new TaskCanceledException("Cancelled");
-                    }
+                    if (pipe?.Error != null)
+                        throw new Exception($"Broken pipe to FFmpeg - it may have crashed: \n{pipe.Error.Message} \n\nTry using another configuration?");
                 }
-
-                // The frames that have been drawn and whose readback is still out.
-                List<CaptureSlot> inFlight = new();
-
-                // Backpressure: the pool is the only source of frame slots, so waiting
-                // for one to come free is what keeps the producer in step with ffmpeg.
-                // Exactly one slot is rented per loop iteration, and the render thread is
-                // the only renter, so a free slot observed here is still free below.
-                //
-                // This is the only place the render thread can block, and it blocks on
-                // the encoder rather than on the GPU: the reader thread hands a slot
-                // back once its bytes have reached the pipe.
-                async Task<CaptureSlot> WaitForSlotAsync()
-                {
-                    while (true)
-                    {
-                        HandOverLandedFrames();
-
-                        if (freeSlots.TryDequeue(out var slot)) return slot;
-
-                        // Waiting for a slot is not capture work. Counting it as such
-                        // overstates the cost of a frame, which drags the derived yield
-                        // interval down. It is the time the render spends waiting on
-                        // the rest of the pipeline -- the reader thread, and through it
-                        // the encoder, or the GPU if the GPU is the one behind.
-                        captureTimer.Stop();
-                        poolWaitTimer.Start();
-
-                        await Task.Yield();
-
-                        poolWaitTimer.Stop();
-                        captureTimer.Start();
-
-                        UpdateProgress();
-                        // A stalled encoder returns no slots, so this is where a
-                        // cancel or an ffmpeg crash has to be noticed -- otherwise the
-                        // wait never ends.
-                        CheckErrors();
-                    }
-                }
-
-                // Hands the frames the GPU has finished with over to the reader thread.
-                //
-                // The GPU works through the queue in order, so the first frame that is
-                // not finished holds up the ones behind it.
-                void HandOverLandedFrames()
-                {
-                    while (inFlight.Count > 0)
-                    {
-                        CaptureSlot slot = inFlight[0];
-
-                        if (slot.HasRequest && !slot.Request.done) break;
-
-                        if (slot.HasRequest && slot.Request.hasError)
-                        {
-                            // The async readback did not work for this frame, so the
-                            // whole render falls back to synchronous ReadPixels from
-                            // here on. The frame itself is recovered the same way --
-                            // the target still holds its content, and it has not been
-                            // redrawn since.
-                            UnityEngine.Debug.LogWarning("Async GPU readback failed; falling back to synchronous ReadPixels for the remainder of this render.");
-                            useAsyncReadback = false;
-
-                            try
-                            {
-                                RenderTexture.active = slot.PendingTarget;
-                                tex.ReadPixels(rectConfig, 0, 0);
-                                FillSlotFromTexture(slot, tex);
-                                slot.HasRequest = false;
-                            }
-                            catch (Exception e)
-                            {
-                                readbackError = "The GPU readback of a frame failed: " + e.Message;
-                                rendering = false;
-                                return;
-                            }
-                        }
-
-                        if (slot.HasRequest)
-                        {
-                            // The request's buffer is only valid while the request
-                            // itself is, so pull the frame out here on the render
-                            // thread; from here on the reader thread treats the slot
-                            // like any other frame.
-                            NativeArray<byte> data = slot.Request.GetData<byte>();
-                            NativeArray<byte>.Copy(data, slot.Payload);
-                        }
-
-                        inFlight.RemoveAt(0);
-
-                        // How long it took for this frame's readback to land after the
-                        // frame was drawn. When the pipeline is saturated this is the
-                        // GPU's turnaround, and it is what the render ends up limited
-                        // by.
-                        double latency = (renderStopwatch.Elapsed.TotalSeconds - slot.IssuedAt) * 1000;
-                        Interlocked.Add(ref gpuLatencyUs, (long)(latency * 1000));
-                        Interlocked.Increment(ref gpuLatencyCount);
-
-                        readerQueue.Enqueue(slot);
-                    }
-                }
-
-                // Fills a slot from the texture, for the synchronous fallback path.
-                //
-                // ReadPixels reads the active render target into the texture, which has
-                // to happen on the render thread -- it is only legal inside the drawing
-                // phase. The reader thread then copies it out and writes it to the pipe
-                // like any other frame.
-                void FillSlotFromTexture(CaptureSlot slot, Texture2D texture)
-                {
-                    // The non-generic overload hands back a managed copy, so ask for
-                    // the byte view of the texture's own memory instead.
-                    NativeArray<byte> raw = texture.GetRawTextureData<byte>();
-
-                    if (bgraSource)
-                    {
-                        // ReadPixels always hands back RGBA-ordered bytes, while the
-                        // pipe expects the device's native BGRA order, so swap the
-                        // channels over. Alpha is forced opaque; the encoder ignores
-                        // it either way.
-                        for (int i = 0; i < raw.Length; i += 4)
-                        {
-                            slot.Payload[i]     = raw[i + 2];
-                            slot.Payload[i + 1] = raw[i + 1];
-                            slot.Payload[i + 2] = raw[i];
-                            slot.Payload[i + 3] = 255;
-                        }
-                    }
-                    else
-                        NativeArray<byte>.Copy(raw, slot.Payload);
-                }
-
-                // The target a frame is rendered into. Alternating between two of them
-                // keeps a readback of one in flight while the other is drawn into.
-                //
-                // A target is drawn into again two frames later, by which point the
-                // readback taken of it has been queued on the GPU ahead of that draw.
-                // The GPU runs the queue in order, so the snapshot still sees the
-                // frame it was taken of rather than the one that replaced it.
-                RenderTexture TargetFor(int idx) => (idx & 1) == 0 ? rtex : rtexAlt;
 
                 {
                     int warmupStep = Mathf.Max(1, totalFrames / 8);
                     for (int i = 0; i < totalFrames; i += warmupStep)
-                    {
-                        UpdateScene(i);
-                        RenderTexture.active = rtex;
-                        _Camera.targetTexture = rtex;
-                        _Camera.Render();
-                    }
-
-                    captureTimer.Restart();
-                    updateSceneMs = 0;
+                        RenderFrame(i);
                 }
 
-                // The render thread only defines frames. It updates the scene, draws
-                // it and hands the slot over; it never waits for the GPU, so the GPU can
-                // be many frames behind without stalling anything here.
-                while (frameIndex < totalFrames)
+                pipe = new FramePipeline(resolution.x, resolution.y, totalFrames, poolSize, maxInFlight,
+                                         rtex, packMat, bgraSource, false, ffmpegInputStream, RenderFrame);
+
+                // The main thread only defines frames: it draws one, packs it and issues
+                // the readback. Readbacks complete across player loop passes, so each pass
+                // collects whatever has landed and tops the pipeline back up. The copy to
+                // the pipe happens on the writer thread.
+                while (!pipe.Drained)
                 {
-                    CaptureSlot slot = await WaitForSlotAsync();
-
-                    UpdateScene(frameIndex);
-
-                    RenderTexture target = TargetFor(frameIndex);
-
-                    renderTimer.Restart();
-                    RenderTexture.active = target;
-                    _Camera.targetTexture = target;
-                    _Camera.Render();
-                    renderTimer.Stop();
-                    renderMs += renderTimer.Elapsed.TotalMilliseconds;
-
-                    if (useAsyncReadback)
-                    {
-                        requestTimer.Restart();
-                        // Plain Request with no explicit format. Two other variants
-                        // both fail in players: an explicit packed-RGB readback is a
-                        // driver-side conversion that D3D11 and Mesa reject outright,
-                        // and RequestIntoNativeArray silently returns a default
-                        // (0x0) request -- it only works in the editor. The callback
-                        // form is accepted everywhere; the frame lands in the
-                        // request's own buffer, which HandOverLandedFrames copies
-                        // into the slot once it is done.
-                        slot.Request = AsyncGPUReadback.Request(target, 0);
-                        requestTimer.Stop();
-                        requestMs += requestTimer.Elapsed.TotalMilliseconds;
-
-                        slot.PendingTarget = target;
-                        slot.HasRequest = true;
-                    }
-                    else
-                    {
-                        // Synchronous fallback (OpenGL ES / unsupported APIs): read the
-                        // pixels back on this thread and let the reader thread do the
-                        // rest.
-                        RenderTexture.active = target;
-                        tex.ReadPixels(rectConfig, 0, 0);
-                        FillSlotFromTexture(slot, tex);
-
-                        slot.PendingTarget = target;
-                        slot.HasRequest = false;
-                    }
-
-                    slot.IssuedAt = renderStopwatch.Elapsed.TotalSeconds;
-                    inFlight.Add(slot);
-
-                    frameIndex++;
-                    frameYieldIndex++;
-                    pacingFrameCount++;
-
                     CheckErrors();
-
-                    if (frameYieldIndex >= YieldInterval() || frameIndex == totalFrames)
-                    {
-                        await YieldToPlayerLoop();
-                    }
-                }
-
-                // Everything that was drawn still has to reach the pipe.
-                while (inFlight.Count > 0)
-                {
-                    HandOverLandedFrames();
-
-                    if (inFlight.Count == 0) break;
-
+                    pipe.Poll();
+                    while (pipe.TrySubmitNext()) { }
+                    UpdateProgress();
                     await Task.Yield();
                 }
 
-                // Close the input stream to signal end of video data
-                rendering = false;
-                readerThread.Join();
+                // Everything has been drawn and read back; the writer may still be pushing
+                // the last frames into the pipe, which is bounded by the encoder.
+                while (pipe.Written < totalFrames)
+                {
+                    CheckErrors();
+                    UpdateProgress();
+                    await Task.Yield();
+                }
+
+                // Closes the input stream, which tells ffmpeg the video is over.
+                pipe.Finish();
+                UnityEngine.Debug.Log(pipe.Summary());
 
                 loaderPanel.ProgressLabel.text = "Finalizing video...";
-
-                LogPacing();
 
                 // Wait for FFmpeg to finish processing
                 if (FFmpegProcess != null && !FFmpegProcess.HasExited)
@@ -2248,7 +1803,6 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                         UnityEngine.Debug.LogWarning($"FFmpeg output task error: {e.Message}");
                     }
                 }
-                QualitySettings.antiAliasing = originalAntiAliasing;
 
                 Close();
                 chartmaker.Notify("Render completed!");
@@ -2273,7 +1827,7 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
 #endif
 
                 transform.Translate(2 * Screen.height * Vector2.up);
-                ThrowRenderModal(e, rtex, tex);
+                ThrowRenderModal(e, rtex, null);
             }
             finally
             {
@@ -2297,36 +1851,32 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
 
                 KillFFmpegProcess();
 
-                // Killing ffmpeg closes the pipe, which breaks the reader thread out
-                // of its write. Waiting for it here keeps it from touching the slot
-                // buffers after they are released below.
-                readerThread?.Join(2000);
+                // Killing ffmpeg closes the pipe, which breaks the writer thread out of
+                // its write. Disposing waits for it before the frame buffers are released.
+                pipe?.Dispose();
 
                 loaderPanel.SetNoCancelButton();
                 chartmaker.Loader.SetActive(false);
 
-                _Camera.targetTexture = null;
+                if (_Camera)
+                {
+                    _Camera.targetTexture = null;
+                    _Camera.enabled = cameraWasEnabled;
+                    _Camera.rect = cameraRect;
+                    _Camera.fieldOfView = cameraFov;
+                }
                 RenderTexture.active = null;
+                QualitySettings.antiAliasing = originalAntiAliasing;
 
                 if (rtex != null)
                 {
                     rtex.Release();
                     Destroy(rtex);
                 }
-                if (rtexAlt != null)
+                if (packMat != null)
                 {
-                    rtexAlt.Release();
-                    Destroy(rtexAlt);
+                    Destroy(packMat);
                 }
-                if (tex != null)
-                {
-                    Destroy(tex);
-                }
-
-                // The slot buffers are native memory, so they have to be released by
-                // hand.
-                foreach (var slot in allSlots)
-                    if (slot.Payload.IsCreated) slot.Payload.Dispose();
 
                 if (songPcmPath != null && File.Exists(songPcmPath))
                 {
@@ -2519,31 +2069,6 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
             }
         }
         
-    }
-
-    /// <summary>
-    /// A slot in the frame pool: it owns the buffer a frame is read back into, and the
-    /// request that fills it.
-    /// </summary>
-    /// <remarks>
-    /// The payload is a NativeArray this code owns rather than the engine's per-request
-    /// buffer, so it stays valid until the slot is recycled. That is what lets the
-    /// reader thread take a frame away from the render thread instead of the payload
-    /// having to be copied out before the next request goes out.
-    /// </remarks>
-    public class CaptureSlot
-    {
-        public NativeArray<byte>         Payload;
-        public AsyncGPUReadbackRequest  Request;
-        public bool                      HasRequest;
-
-        // The target the frame was drawn into, so a failed async readback can be
-        // re-read synchronously instead of the render having to be abandoned.
-        public RenderTexture            PendingTarget;
-
-        // When the frame was drawn, so the GPU's turnaround can be measured when the
-        // readback lands.
-        public double                    IssuedAt;
     }
 
     public enum VideoQualityMode
