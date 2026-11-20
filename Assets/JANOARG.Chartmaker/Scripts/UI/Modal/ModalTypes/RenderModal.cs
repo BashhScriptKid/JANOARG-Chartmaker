@@ -529,6 +529,9 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
 
         private void KillFFmpegProcess()
         {
+            // The render's cleanup calls this even when it failed before ffmpeg started.
+            if (FFmpegProcess == null) return;
+
             if (!FFmpegProcess.HasExited) FFmpegProcess.Kill();
             FFmpegProcess.StandardInput.BaseStream?.Close();
             FFmpegProcess.StandardOutput.BaseStream?.Close();
