@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.Text;
 using System.Threading;
 using Unity.Collections;
 using UnityEngine;
@@ -39,6 +40,11 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
             public bool Ready;   // Bytes already hold the frame (sync path)
             public int Index;
             public int Retries;
+
+            // Diagnostics, captured at submit time.
+            public int SubmitFrame;      // Time.frameCount when the request was issued
+            public float SubmitTime;     // Time.realtimeSinceStartup
+            public string SubmitContext; // RT state and stack, only for the first few frames
         }
 
         readonly int _streamBytes, _texW, _texH, _total, _maxInFlight;
@@ -64,6 +70,14 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
         public bool UseAsync = SystemInfo.supportsAsyncGPUReadback;
         public int AsyncFailures;
         public int SyncFallbacks;
+
+        // Failures by attempt: [0] = first request, [1] = first retry, [2] = second retry.
+        public readonly int[] FailuresByAttempt = new int[3];
+
+        const int VerboseFailureLogs = 8;   // individual failures logged in full
+        const int ContextFrames = 8;        // frames whose submit-site stack is kept
+        int _failureLogs;
+        int _minFailAge = int.MaxValue, _maxFailAge, _minOkAge = int.MaxValue, _maxOkAge;
 
         public int Submitted => _submitted;
         public int Written => Volatile.Read(ref _written);
@@ -163,11 +177,31 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
 
             _renderScene(f.Index);
             Graphics.Blit(_shared, f.Packed, _pack);
+
+            // Blit leaves its destination bound as the active render target. Release it
+            // so the readback is not requested against a target that is still bound.
+            RenderTexture.active = null;
+
+            f.SubmitFrame = Time.frameCount;
+            f.SubmitTime = Time.realtimeSinceStartup;
+            f.SubmitContext = f.Index < ContextFrames ? DescribeSubmit(f) : null;
+
             Request(f);
 
             _inFlight.Enqueue(f);
             _submitted++;
             return true;
+        }
+
+        string DescribeSubmit(Frame f)
+        {
+            var sb = new StringBuilder();
+            sb.Append($"frame {f.Index} submitted at unity frame {f.SubmitFrame}, t={f.SubmitTime:F3}s, ");
+            sb.Append($"active RT={(RenderTexture.active ? RenderTexture.active.name : "null")}, ");
+            sb.Append($"packed={f.Packed.width}x{f.Packed.height} {f.Packed.graphicsFormat} created={f.Packed.IsCreated()}, ");
+            sb.Append($"inFlight={_inFlight.Count}, free={_free.Count}, async={UseAsync}\n");
+            sb.Append(StackTraceUtility.ExtractStackTrace());
+            return sb.ToString();
         }
 
         void Request(Frame f)
@@ -219,12 +253,21 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                 {
                     if (!f.Req.done) return;
 
+                    int age = Time.frameCount - f.SubmitFrame;
+
                     if (f.Req.hasError)
                     {
                         AsyncFailures++;
+                        FailuresByAttempt[Mathf.Min(f.Retries, 2)]++;
+                        if (age < _minFailAge) _minFailAge = age;
+                        if (age > _maxFailAge) _maxFailAge = age;
+                        LogFailure(f, age);
+
                         if (f.Retries < 2)
                         {
                             f.Retries++;
+                            f.SubmitFrame = Time.frameCount;
+                            f.SubmitTime = Time.realtimeSinceStartup;
                             Request(f);   // same packed target, still holding the frame
                             continue;
                         }
@@ -241,6 +284,10 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
                     else
                     {
                         _consecutiveFallbacks = 0;
+                        if (age < _minOkAge) _minOkAge = age;
+                        if (age > _maxOkAge) _maxOkAge = age;
+                        if (f.Retries > 0 && _failureLogs < VerboseFailureLogs)
+                            Debug.Log($"Async readback for frame {f.Index} succeeded on retry {f.Retries} ({f.Req.width}x{f.Req.height}, {age} unity frame(s) after the request).");
 
                         // The request's buffer is only valid while the request is, so
                         // the frame is copied out here, on the main thread.
@@ -256,6 +303,29 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
             }
         }
 
+        // Logs the first few failures in full: what the request reported, what state the
+        // target and pipeline were in, and where the request was issued from.
+        void LogFailure(Frame f, int age)
+        {
+            if (_failureLogs >= VerboseFailureLogs) return;
+            _failureLogs++;
+
+            var r = f.Req;
+            var sb = new StringBuilder();
+            sb.Append($"Async readback failure #{_failureLogs}: frame {f.Index}, attempt {f.Retries + 1}/3, ");
+            sb.Append($"request {r.width}x{r.height} depth={r.depth} layers={r.layerCount}, ");
+            sb.Append($"done={r.done} hasError={r.hasError}, ");
+            sb.Append($"expected {_texW}x{_texH}, packed {f.Packed.width}x{f.Packed.height} {f.Packed.graphicsFormat} created={f.Packed.IsCreated()}, ");
+            sb.Append($"age={age} unity frame(s) / {(Time.realtimeSinceStartup - f.SubmitTime) * 1000f:F1} ms, ");
+            sb.Append($"active RT={(RenderTexture.active ? RenderTexture.active.name : "null")}, ");
+            sb.Append($"inFlight={_inFlight.Count}, free={_free.Count}, submitted={_submitted}, written={Written}, ");
+            sb.Append($"device={SystemInfo.graphicsDeviceType}, asyncSupported={SystemInfo.supportsAsyncGPUReadback}, ");
+            sb.Append($"unity frame={Time.frameCount}\n");
+            sb.Append("Detected in:\n").Append(StackTraceUtility.ExtractStackTrace());
+            if (f.SubmitContext != null) sb.Append("\nIssued from:\n").Append(f.SubmitContext);
+            Debug.LogWarning(sb.ToString());
+        }
+
         /// <summary>Call once everything is submitted and polled. Blocks until the pipe is closed.</summary>
         public void Finish()
         {
@@ -264,7 +334,11 @@ namespace JANOARG.Chartmaker.UI.Modal.ModalTypes
         }
 
         public string Summary() =>
-            $"FramePipeline: {Written}/{_total} written, asyncFailures={AsyncFailures}, syncFallbacks={SyncFallbacks}, async={UseAsync}";
+            $"FramePipeline: {Written}/{_total} written, asyncFailures={AsyncFailures}, syncFallbacks={SyncFallbacks}, async={UseAsync}, " +
+            $"failuresByAttempt=[{FailuresByAttempt[0]},{FailuresByAttempt[1]},{FailuresByAttempt[2]}], " +
+            $"failAgeFrames={Range(_minFailAge, _maxFailAge)}, okAgeFrames={Range(_minOkAge, _maxOkAge)}";
+
+        static string Range(int min, int max) => min == int.MaxValue ? "n/a" : $"{min}..{max}";
 
         /// <summary>Kill ffmpeg first, so a writer blocked on the pipe throws and exits.</summary>
         public void Dispose()
